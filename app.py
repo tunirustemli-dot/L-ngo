@@ -1,734 +1,572 @@
 import os
-import json
+import re
 import secrets
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-
-import psycopg
-from psycopg.rows import dict_row
-from flask import (
-    Flask, request, redirect, url_for, session,
-    render_template_string, flash
-)
+from functools import wraps
+from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for
+from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 
-
-# Neon Console-dan götürdüyün bağlantı ünvanını DATABASE_URL kimi əlavə et.
-DATABASE_URL = os.environ.get("DATABASE_URL")
-SECRET_KEY = os.environ.get("FLASK_SECRET_KEY")
-
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL mühit dəyişəni təyin edilməyib.")
-if not SECRET_KEY:
-    raise RuntimeError("FLASK_SECRET_KEY mühit dəyişəni təyin edilməyib.")
-
+# ==========================================
+# 1. TƏTBİQ VƏ TƏHLÜKƏSİZLİK KONFİQURASİYASI
+# ==========================================
 app = Flask(__name__)
-app.secret_key = SECRET_KEY
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    # HTTPS hostinqdə Secure cookie aktivləşdir:
-    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
-    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+
+# Təhlükəsiz gizli açar (İstehsalatda mühit dəyişənindən götürülməlidir)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', secrets.token_hex(32))
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///lingo_secure.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+# Kuki Təhlükəsizliyi (Session Hijacking & CSRF qoruması)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=7)
+
+db = SQLAlchemy(app)
+
+# Brute-Force və DDoS qoruması (Rate Limiting)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per day", "60 per hour"],
+    storage_uri="memory://"
 )
 
-BAKU = ZoneInfo("Asia/Baku")
-LANGUAGES = [
-    "Azərbaycan", "Rus", "Çin", "İngilis",
-    "Yapon", "Fransız", "İspan", "İtalyan"
+# ==========================================
+# 2. HTTP TƏHLÜKƏSİZLİK BAŞLIQLARI (HEADERS)
+# ==========================================
+@app.after_request
+def add_security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['X-XSS-Protection'] = '1; mode=block'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    return response
+
+# ==========================================
+# 3. VERİLƏNLƏR BAZASI MODELLƏRİ (SQLi Qorumalı)
+# ==========================================
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(50), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(256), nullable=False)
+    xp = db.Column(db.Integer, default=0)
+    streak = db.Column(db.Integer, default=1)
+    hearts = db.Column(db.Integer, default=5)
+    gems = db.Column(db.Integer, default=100)
+    selected_lang = db.Column(db.String(10), default='en')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password, method='pbkdf2:sha256:600000')
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+# ==========================================
+# 4. 50 DİL VƏ DƏRS BAZASI
+# ==========================================
+LANGUAGES_50 = [
+    {"code": "en", "name": "İngilis dili", "flag": "🇬🇧", "hello": "Hello", "thanks": "Thank you", "water": "Water"},
+    {"code": "tr", "name": "Türk dili", "flag": "🇹🇷", "hello": "Merhaba", "thanks": "Teşekkür ederim", "water": "Su"},
+    {"code": "ru", "name": "Rus dili", "flag": "🇷🇺", "hello": "Привет", "thanks": "Спасибо", "water": "Вода"},
+    {"code": "de", "name": "Alman dili", "flag": "🇩🇪", "hello": "Hallo", "thanks": "Danke", "water": "Wasser"},
+    {"code": "fr", "name": "Fransız dili", "flag": "🇫🇷", "hello": "Bonjour", "thanks": "Merci", "water": "Eau"},
+    {"code": "es", "name": "İspan dili", "flag": "🇪🇸", "hello": "Hola", "thanks": "Gracias", "water": "Agua"},
+    {"code": "it", "name": "İtalyan dili", "flag": "🇮🇹", "hello": "Ciao", "thanks": "Grazie", "water": "Acqua"},
+    {"code": "ar", "name": "Ərəb dili", "flag": "🇸🇦", "hello": "مرحبا", "thanks": "شكرا", "water": "ماء"},
+    {"code": "ja", "name": "Yapon dili", "flag": "🇯🇵", "hello": "こんにちは", "thanks": "ありがとう", "water": "水"},
+    {"code": "ko", "name": "Koreya dili", "flag": "🇰🇷", "hello": "안녕하세요", "thanks": "감사합니다", "water": "물"},
+    {"code": "zh", "name": "Çin dili", "flag": "🇨🇳", "hello": "你好", "thanks": "谢谢", "water": "水"},
+    {"code": "pt", "name": "Portuqal dili", "flag": "🇵🇹", "hello": "Olá", "thanks": "Obrigado", "water": "Água"},
+    {"code": "hi", "name": "Hind dili", "flag": "🇮🇳", "hello": "नमस्ते", "thanks": "धन्यवाद", "water": "पानी"},
+    {"code": "fa", "name": "Fars dili", "flag": "🇮🇷", "hello": "سلام", "thanks": "ممنون", "water": "آب"},
+    {"code": "ka", "name": "Gürcü dili", "flag": "🇬🇪", "hello": "გამარჯობა", "thanks": "მადლობა", "water": "წყალი"},
+    {"code": "uk", "name": "Ukrayna dili", "flag": "🇺🇦", "hello": "Привіт", "thanks": "Дякую", "water": "Вода"},
+    {"code": "pl", "name": "Polyak dili", "flag": "🇵🇱", "hello": "Cześć", "thanks": "Dziękuję", "water": "Woda"},
+    {"code": "nl", "name": "Holland dili", "flag": "🇳🇱", "hello": "Hallo", "thanks": "Dank je", "water": "Water"},
+    {"code": "sv", "name": "İsveç dili", "flag": "🇸🇪", "hello": "Hej", "thanks": "Tack", "water": "Vatten"},
+    {"code": "no", "name": "Norveç dili", "flag": "🇳🇴", "hello": "Hei", "thanks": "Takk", "water": "Vann"},
+    {"code": "da", "name": "Danimarka dili", "flag": "🇩🇰", "hello": "Hej", "thanks": "Tak", "water": "Vand"},
+    {"code": "fi", "name": "Fin dili", "flag": "🇫🇮", "hello": "Hei", "thanks": "Kiitos", "water": "Vesi"},
+    {"code": "el", "name": "Yunan dili", "flag": "🇬🇷", "hello": "Γεια σου", "thanks": "Ευχαριστώ", "water": "Νερό"},
+    {"code": "he", "name": "İvrit dili", "flag": "🇮🇱", "hello": "שלום", "thanks": "תודה", "water": "מים"},
+    {"code": "cs", "name": "Çex dili", "flag": "🇨🇿", "hello": "Ahoj", "thanks": "Děkuji", "water": "Voda"},
+    {"code": "hu", "name": "Macar dili", "flag": "🇭🇺", "hello": "Szia", "thanks": "Köszönöm", "water": "Víz"},
+    {"code": "ro", "name": "Rumın dili", "flag": "🇷🇴", "hello": "Salut", "thanks": "Mulțumesc", "water": "Apă"},
+    {"code": "bg", "name": "Bolqar dili", "flag": "🇧🇬", "hello": "Здравей", "thanks": "Благодаря", "water": "Вода"},
+    {"code": "sr", "name": "Serb dili", "flag": "🇷🇸", "hello": "Здраво", "thanks": "Хвала", "water": "Вода"},
+    {"code": "hr", "name": "Xorvat dili", "flag": "🇭🇷", "hello": "Bok", "thanks": "Hvala", "water": "Voda"},
+    {"code": "sk", "name": "Slovak dili", "flag": "🇸🇰", "hello": "Ahoj", "thanks": "Ďakujem", "water": "Voda"},
+    {"code": "sl", "name": "Sloven dili", "flag": "🇸🇮", "hello": "Živjo", "thanks": "Hvala", "water": "Voda"},
+    {"code": "et", "name": "Eston dili", "flag": "🇪🇪", "hello": "Tere", "thanks": "Aitäh", "water": "Vesi"},
+    {"code": "lv", "name": "Latış dili", "flag": "🇱🇻", "hello": "Sveiki", "thanks": "Paldies", "water": "Ūdens"},
+    {"code": "lt", "name": "Litva dili", "flag": "🇱🇹", "hello": "Labas", "thanks": "Ačiū", "water": "Vanduo"},
+    {"code": "kk", "name": "Qazax dili", "flag": "🇰🇿", "hello": "Сәлем", "thanks": "Рақмет", "water": "Су"},
+    {"code": "uz", "name": "Özbək dili", "flag": "🇺🇿", "hello": "Salom", "thanks": "Rahmat", "water": "Suv"},
+    {"code": "ky", "name": "Qırğız dili", "flag": "🇰🇬", "hello": "Салам", "thanks": "Рахмат", "water": "Суу"},
+    {"code": "tk", "name": "Türkmən dili", "flag": "🇹🇲", "hello": "Salam", "thanks": "Sag bol", "water": "Suw"},
+    {"code": "id", "name": "İndoneziya dili", "flag": "🇮🇩", "hello": "Halo", "thanks": "Terima kasih", "water": "Air"},
+    {"code": "ms", "name": "Malay dili", "flag": "🇲🇾", "hello": "Hai", "thanks": "Terima kasih", "water": "Air"},
+    {"code": "vi", "name": "Vyetnam dili", "flag": "🇻🇳", "hello": "Xin chào", "thanks": "Cảm ơn", "water": "Nước"},
+    {"code": "th", "name": "Tay dili", "flag": "🇹🇭", "hello": "สวัสดี", "thanks": "ขอบคุณ", "water": "น้ำ"},
+    {"code": "tl", "name": "Taqaloq dili", "flag": "🇵🇭", "hello": "Kumusta", "thanks": "Salamat", "water": "Tubig"},
+    {"code": "bn", "name": "Benqal dili", "flag": "🇧🇩", "hello": "হ্যালো", "thanks": "ধন্যবাদ", "water": "জল"},
+    {"code": "ur", "name": "Urdu dili", "flag": "🇵🇰", "hello": "سلام", "thanks": "شکریہ", "water": "پانی"},
+    {"code": "sw", "name": "Suahili dili", "flag": "🇰🇪", "hello": "Jambo", "thanks": "Asante", "water": "Maji"},
+    {"code": "af", "name": "Afrikaans dili", "flag": "🇿🇦", "hello": "Hallo", "thanks": "Dankie", "water": "Water"},
+    {"code": "is", "name": "İsland dili", "flag": "🇮🇸", "hello": "Halló", "thanks": "Takk", "water": "Vatn"},
+    {"code": "ga", "name": "İrland dili", "flag": "🇮🇪", "hello": "Dia duit", "thanks": "Go raibh maith agat", "water": "Uisce"}
 ]
 
-# Bu başlanğıc versiyanın dərs lüğəti İngilis dili üçündür.
-# Hər mövzuda 10 söz var. 10 mövzu 10 dəfə təkrarlanır = 100 mərhələ.
-BANKS = {
-    "Salamlaşma": [
-        ("Salam", "Hello", "👋"),
-        ("Sabahınız xeyir", "Good morning", "🌅"),
-        ("Axşamınız xeyir", "Good evening", "🌆"),
-        ("Necəsən?", "How are you?", "🙂"),
-        ("Yaxşıyam", "I am fine", "😊"),
-        ("Sağ ol", "Thank you", "🙏"),
-        ("Zəhmət olmasa", "Please", "🤲"),
-        ("Bəli", "Yes", "👍"),
-        ("Xeyr", "No", "👎"),
-        ("Əlvida", "Goodbye", "👋"),
-    ],
-    "Səyahət və aeroport": [
-        ("Hava limanı", "Airport", "🛫"),
-        ("Bilet", "Ticket", "🎫"),
-        ("Pasport", "Passport", "📘"),
-        ("Çamadan", "Suitcase", "🧳"),
-        ("Təyyarə", "Airplane", "✈️"),
-        ("Uçuş", "Flight", "🛫"),
-        ("Qapı", "Gate", "🚪"),
-        ("Minik kartı", "Boarding pass", "🎟️"),
-        ("Gediş", "Departure", "➡️"),
-        ("Gəliş", "Arrival", "⬅️"),
-    ],
-    "Yemək": [
-        ("Alma", "Apple", "🍎"),
-        ("Banan", "Banana", "🍌"),
-        ("Çörək", "Bread", "🍞"),
-        ("Su", "Water", "💧"),
-        ("Süd", "Milk", "🥛"),
-        ("Düyü", "Rice", "🍚"),
-        ("Şorba", "Soup", "🍲"),
-        ("Yumurta", "Egg", "🥚"),
-        ("Pendir", "Cheese", "🧀"),
-        ("Portağal", "Orange", "🍊"),
-    ],
-    "Ailə": [
-        ("Ana", "Mother", "👩"),
-        ("Ata", "Father", "👨"),
-        ("Bacı", "Sister", "👧"),
-        ("Qardaş", "Brother", "👦"),
-        ("Nənə", "Grandmother", "👵"),
-        ("Baba", "Grandfather", "👴"),
-        ("Xala", "Aunt", "👩‍🦰"),
-        ("Əmi", "Uncle", "👨‍🦱"),
-        ("Əmiuşağı", "Cousin", "🧒"),
-        ("Körpə", "Baby", "👶"),
-    ],
-    "Məktəb": [
-        ("Kitab", "Book", "📚"),
-        ("Qələm", "Pencil", "✏️"),
-        ("Çanta", "Bag", "🎒"),
-        ("Sinif", "Classroom", "🏫"),
-        ("Müəllim", "Teacher", "🧑‍🏫"),
-        ("Masa", "Desk", "🪑"),
-        ("Şagird", "Student", "🧑‍🎓"),
-        ("Dəftər", "Notebook", "📒"),
-        ("Silgi", "Eraser", "🧽"),
-        ("Dərs", "Lesson", "📖"),
-    ],
-    "Rənglər": [
-        ("Qırmızı", "Red", "🟥"),
-        ("Mavi", "Blue", "🟦"),
-        ("Sarı", "Yellow", "🟨"),
-        ("Yaşıl", "Green", "🟩"),
-        ("Narıncı", "Orange", "🟧"),
-        ("Bənövşəyi", "Purple", "🟪"),
-        ("Çəhrayı", "Pink", "🩷"),
-        ("Qara", "Black", "⬛"),
-        ("Ağ", "White", "⬜"),
-        ("Qəhvəyi", "Brown", "🟫"),
-    ],
-    "Rəqəmlər": [
-        ("1", "One", "1️⃣"),
-        ("2", "Two", "2️⃣"),
-        ("3", "Three", "3️⃣"),
-        ("4", "Four", "4️⃣"),
-        ("5", "Five", "5️⃣"),
-        ("12", "Twelve", "🔢"),
-        ("100", "One hundred", "💯"),
-        ("1 000", "One thousand", "🔢"),
-        ("12 345", "Twelve thousand three hundred forty-five", "🔢"),
-        ("54 321", "Fifty-four thousand three hundred twenty-one", "🔢"),
-    ],
-    "Heyvanlar": [
-        ("Pişik", "Cat", "🐈"),
-        ("İt", "Dog", "🐕"),
-        ("Quş", "Bird", "🐦"),
-        ("At", "Horse", "🐎"),
-        ("Dovşan", "Rabbit", "🐇"),
-        ("Balıq", "Fish", "🐟"),
-        ("Tısbağa", "Turtle", "🐢"),
-        ("Şir", "Lion", "🦁"),
-        ("Fil", "Elephant", "🐘"),
-        ("Meymun", "Monkey", "🐒"),
-    ],
-    "Bədən": [
-        ("Baş", "Head", "🙂"),
-        ("Burun", "Nose", "👃"),
-        ("Qulaq", "Ear", "👂"),
-        ("Əl", "Hand", "✋"),
-        ("Ayaq", "Foot", "🦶"),
-        ("Ağız", "Mouth", "👄"),
-        ("Göz", "Eye", "👀"),
-        ("Barmaq", "Finger", "☝️"),
-        ("Saç", "Hair", "💇"),
-        ("Diş", "Tooth", "🦷"),
-    ],
-    "Ev": [
-        ("Ev", "House", "🏠"),
-        ("Qapı", "Door", "🚪"),
-        ("Pəncərə", "Window", "🪟"),
-        ("Yataq", "Bed", "🛏️"),
-        ("Stul", "Chair", "🪑"),
-        ("Masa", "Table", "🪵"),
-        ("Mətbəx", "Kitchen", "🍽️"),
-        ("Otaq", "Room", "🛋️"),
-        ("İşıq", "Light", "💡"),
-        ("Açar", "Key", "🔑"),
-    ],
-}
-TOPICS = list(BANKS.keys())
-STAGES = [
-    {"number": n, "topic": TOPICS[(n - 1) % len(TOPICS)],
-     "unit": (n - 1) // len(TOPICS) + 1}
-    for n in range(1, 101)
-]
+LANG_DICT = {lang['code']: lang for lang in LANGUAGES_50}
 
+# ==========================================
+# 5. KÖMƏKÇİ FUNKSİYALAR VƏ VALİDASİYA
+# ==========================================
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('auth_page'))
+        return f(*args, **kwargs)
+    return decorated_function
 
-def db():
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+def is_strong_password(password):
+    # Minimum 8 simvol, 1 böyük hərf, 1 kiçik hərf, 1 rəqəm
+    if len(password) < 8:
+        return False
+    if not re.search(r"[A-Z]", password) or not re.search(r"[a-z]", password) or not re.search(r"[0-9]", password):
+        return False
+    return True
 
+def sanitize_input(text):
+    return re.sub(r'[<>"\']', '', text.strip())
 
-def init_db():
-    with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id BIGSERIAL PRIMARY KEY,
-                nickname VARCHAR(24) NOT NULL,
-                age INTEGER NOT NULL CHECK (age BETWEEN 6 AND 120),
-                code_hash TEXT NOT NULL,
-                language VARCHAR(30) NOT NULL DEFAULT 'İngilis',
-                unlocked_stage INTEGER NOT NULL DEFAULT 1,
-                score INTEGER NOT NULL DEFAULT 0,
-                streak INTEGER NOT NULL DEFAULT 0,
-                last_practice DATE,
-                reminder_time TIME,
-                reminder_minutes INTEGER NOT NULL DEFAULT 15,
-                reminder_days JSONB NOT NULL DEFAULT '[1,2,3,4,5,6,0]'::jsonb,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-        """)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS users_nickname_lower
-            ON users (LOWER(nickname))
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS friendships (
-                requester_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                target_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                status VARCHAR(12) NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending','accepted')),
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY (requester_id, target_id),
-                CHECK (requester_id <> target_id)
-            )
-        """)
-
-
-def current_user():
-    user_id = session.get("user_id")
-    if not user_id:
-        return None
-    with db() as conn:
-        return conn.execute(
-            "SELECT * FROM users WHERE id=%s", (user_id,)
-        ).fetchone()
-
-
-def page(title, body, user=None, extra_script=""):
-    return render_template_string("""
-    <!doctype html>
-    <html lang="az"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{{ title }} · Lingo</title>
+# ==========================================
+# 6. FRONTEND DİZAYN (DUOLINGO ÜSLUBUNDA)
+# ==========================================
+AUTH_HTML = """
+<!DOCTYPE html>
+<html lang="az">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lingo - 50 Dildə Öyrən!</title>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800;900&display=swap" rel="stylesheet">
     <style>
-      *{box-sizing:border-box}body{margin:0;font:16px system-ui;background:
-      linear-gradient(145deg,#e6ddff,#dce9ff 55%,#eef1ff);color:#27354a}
-      header{position:sticky;top:0;background:#ffffffed;padding:14px 5%;
-      display:flex;justify-content:space-between;align-items:center}
-      main{width:min(94%,760px);margin:28px auto 60px;background:#ffffffed;
-      border:1px solid white;border-radius:22px;padding:24px}
-      h1{margin-top:0}a{color:#514889}button,.btn{border:0;border-radius:12px;
-      padding:12px 16px;background:#244f43;color:#fff;font-weight:700;
-      cursor:pointer;text-decoration:none;display:inline-block}
-      button:disabled{opacity:.5}input,select{font:inherit;padding:11px;
-      border:1px solid #dce2ee;border-radius:10px;width:100%;margin:6px 0 14px}
-      label{font-weight:650}.muted{color:#69778b}.card{padding:15px;
-      background:#f7f5ff;border-radius:14px;margin:10px 0}
-      .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
-      .stage{background:white;color:#34435c;border:1px solid #e3e5f0}
-      .locked{opacity:.45}.good{color:#22754e}.bad{color:#a63737}
-      .row{display:flex;justify-content:space-between;gap:12px;padding:12px;
-      background:#fff;border-radius:12px;margin:8px 0}
-      .word{font-size:24px;font-weight:800;text-align:center;padding:22px}
-      .flash{padding:12px;background:#fff4d9;border-radius:10px}
+        :root {
+            --green: #58cc02; --green-dark: #46a302;
+            --blue: #1cb0f6; --blue-dark: #1899d6;
+            --text: #3c3c3c; --border: #e5e5e5; --bg: #ffffff;
+        }
+        * { box-sizing: border-box; font-family: 'Nunito', sans-serif; margin: 0; padding: 0; }
+        body { background: #f7f7f7; display: flex; justify-content: center; align-items: center; min-height: 100vh; color: var(--text); }
+        .card { background: var(--bg); border: 2px solid var(--border); border-radius: 20px; padding: 40px; width: 100%; max-width: 420px; text-align: center; box-shadow: 0 8px 0 var(--border); }
+        .logo { font-size: 42px; font-weight: 900; color: var(--green); margin-bottom: 10px; letter-spacing: -1px; }
+        .subtitle { color: #777; font-weight: 700; margin-bottom: 25px; font-size: 15px; }
+        input { width: 100%; padding: 14px 16px; margin-bottom: 14px; border: 2px solid var(--border); border-radius: 14px; font-size: 16px; font-weight: 700; background: #f7f7f7; outline: none; transition: 0.2s; }
+        input:focus { border-color: var(--blue); background: #fff; }
+        .btn { width: 100%; padding: 15px; border: none; border-radius: 16px; font-size: 16px; font-weight: 800; color: #fff; background: var(--green); box-shadow: 0 5px 0 var(--green-dark); cursor: pointer; text-transform: uppercase; letter-spacing: 1px; transition: 0.1s; }
+        .btn:active { transform: translateY(4px); box-shadow: 0 1px 0 var(--green-dark); }
+        .switch { margin-top: 20px; font-weight: 700; color: var(--blue); cursor: pointer; }
+        .alert { background: #ffdfe0; color: #ea2b2b; padding: 12px; border-radius: 12px; font-weight: 700; margin-bottom: 15px; font-size: 14px; display: none; }
+        .shield { margin-top: 20px; font-size: 12px; color: #afafaf; font-weight: 700; }
     </style>
-    <header><strong>🐦 Lingo</strong>
-      {% if user %}
-      <nav>⭐ {{ user.score }} · 🔥 {{ user.streak }}
-        &nbsp; <a href="{{ url_for('dashboard') }}">Lobbi</a>
-        &nbsp; <a href="{{ url_for('leaderboard') }}">Reytinq</a>
-        &nbsp; <a href="{{ url_for('profile') }}">{{ user.nickname }}</a>
-        &nbsp; <a href="{{ url_for('logout') }}">Çıx</a>
-      </nav>
-      {% endif %}
-    </header>
-    <main><h1>{{ title }}</h1>
-      {% for msg in get_flashed_messages() %}<p class="flash">{{ msg }}</p>{% endfor %}
-      {{ body|safe }}
-    </main>{{ extra_script|safe }}
-    </html>
-    """, title=title, body=body, user=user, extra_script=extra_script)
+</head>
+<body>
+    <div class="card">
+        <div class="logo">🦉 Lingo</div>
+        <div class="subtitle" id="form-title">50 dili pulsuz və təhlükəsiz öyrən!</div>
+        <div class="alert" id="alert-box"></div>
+        
+        <form id="auth-form">
+            <input type="text" id="username" placeholder="İstifadəçi adı" required>
+            <input type="email" id="email" placeholder="E-poçt ünvanı" style="display:none;">
+            <input type="password" id="password" placeholder="Şifrə (Min. 8 simvol, Böyük hərf, Rəqəm)" required>
+            <button type="submit" class="btn" id="submit-btn">DAXİL OL</button>
+        </form>
+        
+        <div class="switch" onclick="toggleMode()" id="switch-text">Hesabın yoxdur? Qeydiyyatdan keç</div>
+        <div class="shield">🛡️ PBKDF2-SHA256 & Anti-BruteForce ilə qorunur</div>
+    </div>
 
+    <script>
+        let isLogin = true;
+        function toggleMode() {
+            isLogin = !isLogin;
+            document.getElementById('email').style.display = isLogin ? 'none' : 'block';
+            document.getElementById('email').required = !isLogin;
+            document.getElementById('submit-btn').innerText = isLogin ? 'DAXİL OL' : 'HESAB YARAT';
+            document.getElementById('switch-text').innerText = isLogin ? 'Hesabın yoxdur? Qeydiyyatdan keç' : 'Artıq hesabın var? Daxil ol';
+            document.getElementById('alert-box').style.display = 'none';
+        }
 
-def require_user():
-    user = current_user()
+        document.getElementById('auth-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const endpoint = isLogin ? '/api/login' : '/api/register';
+            const payload = {
+                username: document.getElementById('username').value,
+                email: document.getElementById('email').value,
+                password: document.getElementById('password').value
+            };
+
+            const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (data.success) {
+                window.location.href = '/';
+            } else {
+                const alertBox = document.getElementById('alert-box');
+                alertBox.innerText = data.message;
+                alertBox.style.display = 'block';
+            }
+        });
+    </script>
+</body>
+</html>
+"""
+
+APP_HTML = """
+<!DOCTYPE html>
+<html lang="az">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lingo - Ana Səhifə</title>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800;900&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --green: #58cc02; --green-dark: #46a302;
+            --blue: #1cb0f6; --blue-dark: #1899d6;
+            --red: #ff4b4b; --orange: #ff9600;
+            --border: #e5e5e5; --text: #3c3c3c;
+        }
+        * { box-sizing: border-box; font-family: 'Nunito', sans-serif; margin: 0; padding: 0; }
+        body { background: #fff; color: var(--text); display: flex; min-height: 100vh; }
+        
+        /* Sol Menyu */
+        .sidebar { width: 250px; border-right: 2px solid var(--border); padding: 25px 15px; display: flex; flex-direction: column; justify-content: space-between; position: fixed; height: 100vh; background: #fff; }
+        .logo { font-size: 34px; font-weight: 900; color: var(--green); padding-left: 15px; margin-bottom: 30px; }
+        .nav-item { display: flex; align-items: center; gap: 15px; padding: 14px 18px; border-radius: 14px; font-weight: 800; font-size: 16px; color: #777; cursor: pointer; margin-bottom: 8px; text-transform: uppercase; transition: 0.2s; }
+        .nav-item:hover, .nav-item.active { background: #ddf4ff; color: var(--blue); border: 2px solid #84d8ff; }
+        .logout-btn { color: var(--red); border: 2px solid transparent; }
+        .logout-btn:hover { background: #ffdfe0; border-color: #ffb2b2; color: var(--red); }
+
+        /* Əsas Sahə */
+        .main { margin-left: 250px; flex: 1; padding: 25px 40px; max-width: 1100px; }
+        
+        /* Üst Statistika Paneli */
+        .top-bar { display: flex; justify-content: space-between; align-items: center; padding-bottom: 20px; border-bottom: 2px solid var(--border); margin-bottom: 30px; flex-wrap: wrap; gap: 15px; }
+        .lang-selector-btn { display: flex; align-items: center; gap: 10px; padding: 10px 18px; border: 2px solid var(--border); border-radius: 14px; font-weight: 800; cursor: pointer; background: #fff; box-shadow: 0 3px 0 var(--border); }
+        .stats { display: flex; gap: 25px; font-weight: 900; font-size: 18px; }
+        .stat-item { display: flex; align-items: center; gap: 6px; }
+
+        /* Dərs Yolu (Learning Path) */
+        .unit-banner { background: var(--green); color: #fff; padding: 22px 28px; border-radius: 18px; margin-bottom: 40px; box-shadow: 0 6px 0 var(--green-dark); display: flex; justify-content: space-between; align-items: center; }
+        .path-container { display: flex; flex-direction: column; align-items: center; gap: 30px; padding: 20px 0; }
+        .lesson-node { width: 80px; height: 80px; border-radius: 50%; background: var(--green); box-shadow: 0 7px 0 var(--green-dark); display: flex; justify-content: center; align-items: center; font-size: 34px; color: #fff; cursor: pointer; transition: 0.1s; position: relative; }
+        .lesson-node:active { transform: translateY(5px); box-shadow: 0 2px 0 var(--green-dark); }
+        .lesson-node:nth-child(2) { transform: translateX(-45px); }
+        .lesson-node:nth-child(3) { transform: translateX(45px); }
+        .lesson-node.locked { background: #e5e5e5; box-shadow: 0 7px 0 #afafaf; color: #afafaf; }
+
+        /* 50 Dil Modalı */
+        .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); justify-content: center; align-items: center; z-index: 1000; padding: 20px; }
+        .modal-content { background: #fff; border-radius: 20px; width: 100%; max-width: 750px; max-height: 85vh; overflow-y: auto; padding: 30px; }
+        .lang-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; margin-top: 20px; }
+        .lang-card { border: 2px solid var(--border); border-radius: 14px; padding: 14px; text-align: center; cursor: pointer; font-weight: 800; transition: 0.15s; box-shadow: 0 3px 0 var(--border); }
+        .lang-card:hover { border-color: var(--blue); background: #f0faff; }
+        .lang-card.selected { border-color: var(--green); background: #e9ffdb; }
+
+        /* İnteraktiv Dərs Ekranı */
+        .quiz-box { text-align: center; padding: 20px; }
+        .options-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin: 30px 0; }
+        .opt-btn { padding: 18px; border: 2px solid var(--border); border-radius: 16px; background: #fff; font-size: 18px; font-weight: 800; cursor: pointer; box-shadow: 0 4px 0 var(--border); }
+        .opt-btn:hover { background: #f7f7f7; }
+        .opt-btn.selected { border-color: var(--blue); background: #ddf4ff; color: var(--blue); }
+        .check-btn { width: 100%; padding: 16px; border: none; border-radius: 16px; background: var(--green); color: #fff; font-weight: 900; font-size: 18px; box-shadow: 0 5px 0 var(--green-dark); cursor: pointer; }
+
+        @media (max-width: 768px) {
+            .sidebar { width: 100%; height: auto; position: static; flex-direction: row; padding: 10px; border-right: none; border-bottom: 2px solid var(--border); }
+            .logo { margin: 0; font-size: 24px; }
+            .main { margin-left: 0; padding: 20px; }
+            .options-grid { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Sol Menyu -->
+    <div class="sidebar">
+        <div>
+            <div class="logo">🦉 Lingo</div>
+            <div class="nav-item active" onclick="closeAllModals()">🏠 Öyrən</div>
+            <div class="nav-item" onclick="openLangModal()">🌍 50 Dil Seçimi</div>
+            <div class="nav-item" onclick="alert('Təhlükəsizlik Statusu: Aktiv! Şifrəniz PBKDF2-SHA256 ilə qorunur.')">🛡️ Təhlükəsizlik</div>
+        </div>
+        <a href="/logout" style="text-decoration:none;">
+            <div class="nav-item logout-btn">🚪 Çıxış ({{ user.username }})</div>
+        </a>
+    </div>
+
+    <!-- Əsas Məzmun -->
+    <div class="main">
+        <div class="top-bar">
+            <div class="lang-selector-btn" onclick="openLangModal()">
+                <span style="font-size:24px;">{{ current_lang.flag }}</span>
+                <span>{{ current_lang.name }} (Dəyiş)</span>
+            </div>
+
+            <div class="stats">
+                <div class="stat-item" style="color: var(--orange);">🔥 <span id="streak-val">{{ user.streak }}</span></div>
+                <div class="stat-item" style="color: var(--blue);">💎 <span id="gems-val">{{ user.gems }}</span></div>
+                <div class="stat-item" style="color: var(--red);">❤️ <span id="hearts-val">{{ user.hearts }}</span></div>
+                <div class="stat-item" style="color: var(--green);">⚡ <span id="xp-val">{{ user.xp }}</span> XP</div>
+            </div>
+        </div>
+
+        <!-- Bölmə Başlığı -->
+        <div class="unit-banner">
+            <div>
+                <div style="font-size:14px; opacity:0.9; font-weight:800;">BÖLMƏ 1</div>
+                <h2 style="font-size:24px; font-weight:900;">{{ current_lang.name }}: Əsas İfadələr</h2>
+            </div>
+            <div style="font-size:40px;">🎯</div>
+        </div>
+
+        <!-- Dərs Dairələri -->
+        <div class="path-container">
+            <div class="lesson-node" onclick="startLesson(1)" title="Dərs 1: Salamlaşma">⭐</div>
+            <div class="lesson-node" onclick="startLesson(2)" title="Dərs 2: Nəzakət sözləri">📖</div>
+            <div class="lesson-node" onclick="startLesson(3)" title="Dərs 3: Gündəlik sözlər">🏆</div>
+            <div class="lesson-node locked" onclick="alert('Bu dərsi açmaq üçün əvvəlki dərsləri tamamlayın!')">🔒</div>
+        </div>
+    </div>
+
+    <!-- 50 Dil Seçimi Modalı -->
+    <div class="modal" id="lang-modal">
+        <div class="modal-content">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <h2>🌍 Öyrənmək İstədiyin Dili Seç (50 Dil)</h2>
+                <button onclick="closeAllModals()" style="border:none; background:none; font-size:24px; cursor:pointer; font-weight:900;">✖</button>
+            </div>
+            <input type="text" id="lang-search" onkeyup="filterLangs()" placeholder="Dil axtar (məs: Yapon, Alman, Türk)..." style="width:100%; padding:12px; margin-top:15px; border:2px solid #e5e5e5; border-radius:12px; font-weight:700;">
+            <div class="lang-grid" id="lang-grid">
+                {% for lang in languages %}
+                <div class="lang-card {% if lang.code == current_lang.code %}selected{% endif %}" onclick="selectLanguage('{{ lang.code }}')">
+                    <div style="font-size:32px; margin-bottom:5px;">{{ lang.flag }}</div>
+                    <div>{{ lang.name }}</div>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
+    <!-- İnteraktiv Dərs Modalı -->
+    <div class="modal" id="lesson-modal">
+        <div class="modal-content quiz-box">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px;">
+                <span style="font-weight:900; color:var(--green);">DƏRS TAPŞIRIĞI (+15 XP)</span>
+                <button onclick="closeAllModals()" style="border:none; background:none; font-size:22px; cursor:pointer;">✖</button>
+            </div>
+            <h2 id="question-text" style="font-size:24px; margin-bottom:10px;"></h2>
+            <p style="color:#777; font-weight:700;">Düzgün tərcüməni seçin:</p>
+            <div class="options-grid" id="options-container"></div>
+            <div id="feedback-msg" style="font-weight:900; font-size:18px; margin-bottom:15px;"></div>
+            <button class="check-btn" onclick="checkAnswer()">YOXLAMAQ</button>
+        </div>
+    </div>
+
+    <script>
+        const currentLangData = {{ current_lang | tojson }};
+        let selectedOption = null;
+        let correctAnswer = "";
+
+        function openLangModal() { document.getElementById('lang-modal').style.display = 'flex'; }
+        function closeAllModals() {
+            document.getElementById('lang-modal').style.display = 'none';
+            document.getElementById('lesson-modal').style.display = 'none';
+        }
+
+        function filterLangs() {
+            const q = document.getElementById('lang-search').value.toLowerCase();
+            document.querySelectorAll('.lang-card').forEach(card => {
+                card.style.display = card.innerText.toLowerCase().includes(q) ? 'block' : 'none';
+            });
+        }
+
+        async function selectLanguage(code) {
+            const res = await fetch('/api/select-language', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code: code })
+            });
+            if (res.ok) window.location.reload();
+        }
+
+        function startLesson(level) {
+            selectedOption = null;
+            document.getElementById('feedback-msg').innerText = "";
+            const questions = [
+                { q: `"${currentLangData.hello}" sözünün mənası nədir?`, ans: "Salam", opts: ["Salam", "Sağ ol", "Su", "Kitab"] },
+                { q: `"${currentLangData.thanks}" ifadəsi nə deməkdir?`, ans: "Təşəkkür edirəm", opts: ["Bəli", "Xeyr", "Təşəkkür edirəm", "Sabahınız xeyir"] },
+                { q: `"${currentLangData.water}" sözü nəyi bildirir?`, ans: "Su", opts: ["Çörək", "Su", "Ev", "Dost"] }
+            ];
+            const item = questions[level - 1];
+            correctAnswer = item.ans;
+            document.getElementById('question-text').innerText = item.q;
+            
+            const container = document.getElementById('options-container');
+            container.innerHTML = "";
+            item.opts.sort(() => Math.random() - 0.5).forEach(opt => {
+                const btn = document.createElement('button');
+                btn.className = 'opt-btn';
+                btn.innerText = opt;
+                btn.onclick = () => {
+                    document.querySelectorAll('.opt-btn').forEach(b => b.classList.remove('selected'));
+                    btn.classList.add('selected');
+                    selectedOption = opt;
+                };
+                container.appendChild(btn);
+            });
+            document.getElementById('lesson-modal').style.display = 'flex';
+        }
+
+        async function checkAnswer() {
+            if (!selectedOption) return alert("Zəhmət olmasa bir variant seçin!");
+            const isCorrect = selectedOption === correctAnswer;
+            const res = await fetch('/api/complete-lesson', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ correct: isCorrect })
+            });
+            const data = await res.json();
+            const fb = document.getElementById('feedback-msg');
+            if (isCorrect) {
+                fb.style.color = "var(--green)";
+                fb.innerText = "🎉 Əla! +15 XP və +5 Almaz qazandın!";
+                document.getElementById('xp-val').innerText = data.xp;
+                document.getElementById('gems-val').innerText = data.gems;
+                setTimeout(closeAllModals, 1400);
+            } else {
+                fb.style.color = "var(--red)";
+                fb.innerText = `❌ Səhvdir! Düzgün cavab: ${correctAnswer} (-1 Ürək)`;
+                document.getElementById('hearts-val').innerText = data.hearts;
+            }
+        }
+    </script>
+</body>
+</html>
+"""
+
+# ==========================================
+# 7. BACKEND API ROUTELARI
+# ==========================================
+@app.route('/')
+@login_required
+def index():
+    user = db.session.get(User, session['user_id'])
     if not user:
-        flash("Davam etmək üçün hesabına daxil ol.")
-        return None
-    return user
+        session.clear()
+        return redirect(url_for('auth_page'))
+    current_lang = LANG_DICT.get(user.selected_lang, LANGUAGES_50[0])
+    return render_template_string(APP_HTML, user=user, languages=LANGUAGES_50, current_lang=current_lang)
 
+@app.route('/auth')
+def auth_page():
+    if 'user_id' in session:
+        return redirect(url_for('index'))
+    return render_template_string(AUTH_HTML)
 
-def local_today():
-    return datetime.now(BAKU).date()
-
-
-def reset_streak_if_missed(user):
-    if not user or not user["last_practice"]:
-        return user
-    if user["last_practice"] < local_today() - timedelta(days=1):
-        with db() as conn:
-            conn.execute("UPDATE users SET streak=0 WHERE id=%s", (user["id"],))
-        user["streak"] = 0
-    return user
-
-
-@app.route("/", methods=["GET", "POST"])
-def home():
-    if current_user():
-        return redirect(url_for("dashboard"))
-    body = """
-    <p class="muted">Öyrənmə irəliləyişin Neon bazasında saxlanacaq.</p>
-    <div class="grid">
-      <section class="card"><h2>Hesab yarat</h2>
-        <form method="post" action="/register">
-          <label>Ləqəb</label><input name="nickname" maxlength="24" required>
-          <label>Yaş (6+)</label><input name="age" type="number" min="6" max="120" required>
-          <label>8 rəqəmli şəxsi kod</label>
-          <input name="code" type="password" inputmode="numeric"
-                 pattern="[0-9]{8}" minlength="8" maxlength="8" required>
-          <button>Hesab yarat</button>
-        </form>
-      </section>
-      <section class="card"><h2>Daxil ol</h2>
-        <form method="post" action="/login">
-          <label>Ləqəb</label><input name="nickname" maxlength="24" required>
-          <label>Yaş</label><input name="age" type="number" min="6" max="120" required>
-          <label>8 rəqəmli kod</label>
-          <input name="code" type="password" inputmode="numeric"
-                 pattern="[0-9]{8}" minlength="8" maxlength="8" required>
-          <button>Daxil ol</button>
-        </form>
-      </section>
-    </div>"""
-    return page("Salam! Başlayaq?", body)
-
-
-@app.post("/register")
+@app.route('/api/register', methods=['POST'])
+@limiter.limit("5 per minute")  # Spam qeydiyyatların qarşısını alır
 def register():
-    nickname = request.form.get("nickname", "").strip()
-    code = request.form.get("code", "")
-    try:
-        age = int(request.form.get("age", "0"))
-    except ValueError:
-        age = 0
-    if not nickname or age < 6 or age > 120 or not code.isdigit() or len(code) != 8:
-        flash("Ləqəb, 6+ yaş və 8 rəqəmli kod daxil et.")
-        return redirect(url_for("home"))
-    try:
-        with db() as conn:
-            row = conn.execute("""
-                INSERT INTO users(nickname,age,code_hash)
-                VALUES (%s,%s,%s) RETURNING id
-            """, (nickname, age, generate_password_hash(code))).fetchone()
-    except psycopg.errors.UniqueViolation:
-        flash("Bu ləqəb artıq götürülüb. Başqa ləqəb seç.")
-        return redirect(url_for("home"))
-    session.clear()
-    session["user_id"] = row["id"]
-    return redirect(url_for("dashboard"))
+    data = request.get_json()
+    username = sanitize_input(data.get('username', ''))
+    email = sanitize_input(data.get('email', ''))
+    password = data.get('password', '')
 
+    if len(username) < 3 or len(username) > 30:
+        return jsonify({"success": False, "message": "İstifadəçi adı 3-30 simvol arası olmalıdır."}), 400
+    if not is_strong_password(password):
+        return jsonify({"success": False, "message": "Şifrə ən az 8 simvol, 1 böyük hərf, 1 kiçik hərf və 1 rəqəmdən ibarət olmalıdır!"}), 400
+    if User.query.filter((User.username == username) | (User.email == email)).first():
+        return jsonify({"success": False, "message": "Bu istifadəçi adı və ya e-poçt artıq mövcuddur."}), 400
 
-@app.post("/login")
+    new_user = User(username=username, email=email)
+    new_user.set_password(password)
+    db.session.add(new_user)
+    db.session.commit()
+
+    session.permanent = True
+    session['user_id'] = new_user.id
+    return jsonify({"success": True})
+
+@app.route('/api/login', methods=['POST'])
+@limiter.limit("10 per minute")  # Brute-force şifrə qırma hücumlarına qarşı limit
 def login():
-    nickname = request.form.get("nickname", "").strip()
-    code = request.form.get("code", "")
-    try:
-        age = int(request.form.get("age", "0"))
-    except ValueError:
-        age = 0
-    with db() as conn:
-        user = conn.execute(
-            "SELECT * FROM users WHERE LOWER(nickname)=LOWER(%s) AND age=%s",
-            (nickname, age)
-        ).fetchone()
-    if not user or not check_password_hash(user["code_hash"], code):
-        flash("Ləqəb, yaş və ya kod uyğun gəlmədi.")
-        return redirect(url_for("home"))
-    session.clear()
-    session["user_id"] = user["id"]
-    return redirect(url_for("dashboard"))
+    data = request.get_json()
+    username = sanitize_input(data.get('username', ''))
+    password = data.get('password', '')
 
+    user = User.query.filter_by(username=username).first()
+    if user and user.check_password(password):
+        session.permanent = True
+        session['user_id'] = user.id
+        return jsonify({"success": True})
+    
+    return jsonify({"success": False, "message": "İstifadəçi adı və ya şifrə yanlışdır!"}), 401
 
-@app.get("/logout")
+@app.route('/api/select-language', methods=['POST'])
+@login_required
+def select_language():
+    data = request.get_json()
+    code = data.get('code')
+    if code in LANG_DICT:
+        user = db.session.get(User, session['user_id'])
+        user.selected_lang = code
+        db.session.commit()
+        return jsonify({"success": True})
+    return jsonify({"success": False}), 400
+
+@app.route('/api/complete-lesson', methods=['POST'])
+@login_required
+def complete_lesson():
+    data = request.get_json()
+    user = db.session.get(User, session['user_id'])
+    if data.get('correct'):
+        user.xp += 15
+        user.gems += 5
+    else:
+        if user.hearts > 0:
+            user.hearts -= 1
+    db.session.commit()
+    return jsonify({"xp": user.xp, "gems": user.gems, "hearts": user.hearts})
+
+@app.route('/logout')
 def logout():
     session.clear()
-    return redirect(url_for("home"))
+    return redirect(url_for('auth_page'))
 
+# ==========================================
+# 8. VERİLƏNLƏR BAZASININ YARADILMASI VƏ İŞƏ SALINMASI
+# ==========================================
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
+    # İstehsalat (Production) serverində debug=False olmalıdır!
+    app.run(host='0.0.0.0', port=5000, debug=False)
+🚀 GitHub və Local İşə Salma Təlimatı
+Kompüterində Lingo adlı qovluq yarat və içinə app.py və requirements.txt fayllarını yerləşdir.
 
-@app.get("/dashboard")
-def dashboard():
-    user = reset_streak_if_missed(require_user())
-    if not user:
-        return redirect(url_for("home"))
-    body = f"""
-    <p>Salam, {user['nickname']}! Dərslərə davam et.</p>
-    <div class="grid">
-      <div class="card">⭐ Xal: <b>{user['score']}</b></div>
-      <div class="card">🔥 Gündəlik seriya: <b>{user['streak']} gün</b></div>
-      <div class="card">Açıq mərhələ: <b>{user['unlocked_stage']} / 100</b></div>
-    </div>
-    <p><a class="btn" href="/schedule">Dərs vaxtını seç ⏰</a></p>
-    <div class="grid">
-    """
-    for stage in STAGES:
-        unlocked = stage["number"] <= user["unlocked_stage"]
-        cls = "stage" if unlocked else "stage locked"
-        label = f"{stage['number']}. {stage['topic']} · səviyyə {stage['unit']}"
-        if unlocked:
-            body += f'<a class="{cls}" href="/stage/{stage["number"]}">{label}</a>'
-        else:
-            body += f'<span class="{cls}">{label} 🔒</span>'
-    body += "</div>"
-    return page("Öyrənmə yolun", body, user)
+Terminalı aç və kitabxanaları yüklə:
 
-
-@app.get("/stage/<int:number>")
-def stage(number):
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if not 1 <= number <= 100 or number > user["unlocked_stage"]:
-        flash("Bu mərhələ hələ bağlıdır.")
-        return redirect(url_for("dashboard"))
-    topic = STAGES[number - 1]["topic"]
-    words = BANKS[topic]
-    # Testdə çıxacaq 10 sözü öncө öyrənmə kartlarında göstərir.
-    body = f'<p class="muted">{topic} · Mərhələ {number} · əvvəl sözləri öyrən</p>'
-    body += '<div class="grid">'
-    for az, en, icon in words:
-        body += (
-            f'<article class="card"><div class="word">{icon}</div>'
-            f'<h2>{az}</h2><p><b>{en}</b></p></article>'
-        )
-    body += "</div><p>Bu 10 söz testdə çıxacaq.</p>"
-    body += f'<a class="btn" href="/quiz/{number}/0">Testə başla</a>'
-    body += f' <a href="/dashboard">Lobbiyə dön</a>'
-    return page("Əvvəl öyrən", body, user)
-
-
-@app.get("/quiz/<int:number>/<int:q>")
-def quiz(number, q):
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if not 1 <= number <= 100 or number > user["unlocked_stage"] or not 0 <= q < 10:
-        return redirect(url_for("dashboard"))
-    topic = STAGES[number - 1]["topic"]
-    words = BANKS[topic]
-    az, answer, icon = words[q]
-    choices = [answer, words[(q + 1) % 10][1], words[(q + 2) % 10][1]]
-    body = f"""
-    <p class="muted">Mərhələ {number} · Sual {q+1} / 10</p>
-    <div class="word"> {icon} </div>
-    <h2>“{az}” ingilis dilində necə deyilir?</h2>
-    <form method="post" action="/answer/{number}/{q}">
-      {"".join(f'<button class="stage" name="answer" value="{c}">{c}</button>' for c in choices)}
-    </form>
-    <p class="muted">Cavabı seçəndən sonra növbəti sual açılır.</p>
-    """
-    return page("Test", body, user)
-
-
-@app.post("/answer/<int:number>/<int:q>")
-def answer(number, q):
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if not 1 <= number <= 100 or number > user["unlocked_stage"] or not 0 <= q < 10:
-        return redirect(url_for("dashboard"))
-    topic = STAGES[number - 1]["topic"]
-    words = BANKS[topic]
-    az, correct, _ = words[q]
-    selected = request.form.get("answer", "")
-    result_key = f"quiz_{number}"
-    results = session.get(result_key, [])
-    is_correct = selected == correct
-    results.append({
-        "az": az, "chosen": selected,
-        "correct_answer": correct, "ok": is_correct
-    })
-    session[result_key] = results
-    if is_correct:
-        with db() as conn:
-            conn.execute("UPDATE users SET score=score+10 WHERE id=%s", (user["id"],))
-    if q < 9:
-        return redirect(url_for("quiz", number=number, q=q + 1))
-    correct_count = sum(1 for item in results if item["ok"])
-    passed = correct_count >= 7
-    with db() as conn:
-        if passed:
-            today = datetime.now(BAKU).date()
-            row = conn.execute(
-                "SELECT streak,last_practice FROM users WHERE id=%s",
-                (user["id"],)
-            ).fetchone()
-            if row["last_practice"] == today:
-                new_streak = row["streak"]
-            elif row["last_practice"] == today - timedelta(days=1):
-                new_streak = row["streak"] + 1
-            else:
-                new_streak = 1
-            conn.execute("""
-                UPDATE users
-                SET unlocked_stage=GREATEST(unlocked_stage,%s),
-                    streak=%s,last_practice=%s
-                WHERE id=%s
-            """, (min(number + 1, 100), new_streak, today, user["id"]))
-    session[f"result_{number}"] = results
-    session.pop(result_key, None)
-    return redirect(url_for("result", number=number))
-
-
-@app.get("/result/<int:number>")
-def result(number):
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    results = session.get(f"result_{number}", [])
-    correct_count = sum(1 for item in results if item["ok"])
-    body = f"""
-    <h2>{correct_count} / 10 düzgün cavab</h2>
-    <p>{"Mərhələ keçildi! Növbəti mərhələ açıldı." if correct_count >= 7 else "7 düzgün cavab lazımdır. Təkrar yoxla."}</p>
-    """
-    for i, item in enumerate(results, 1):
-        cls = "good" if item["ok"] else "bad"
-        body += (
-            f'<div class="card {cls}">{i}. {item["az"]} — '
-            f'sənin cavabın: {item["chosen"]}'
-        )
-        if not item["ok"]:
-            body += f' · düzgün cavab: {item["correct_answer"]}'
-        body += "</div>"
-    body += f'<a class="btn" href="/stage/{number}">Təkrar et</a> '
-    if correct_count >= 7 and number < 100:
-        body += f'<a class="btn" href="/stage/{number+1}">Növbəti mərhələ</a> '
-    body += '<a href="/dashboard">Lobbiyə dön</a>'
-    return page("Mərhələ nəticəsi", body, user)
-
-
-@app.get("/leaderboard")
-def leaderboard():
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    with db() as conn:
-        rows = conn.execute("""
-            SELECT nickname, score, unlocked_stage
-            FROM users ORDER BY score DESC, nickname ASC LIMIT 100
-        """).fetchall()
-    body = "<p>İstifadəçilər xallarına görə sıralanıb.</p>"
-    for place, row in enumerate(rows, 1):
-        body += (
-            f'<div class="row"><span>{place}. {row["nickname"]}</span>'
-            f'<span>{row["unlocked_stage"]-1}/100 mərhələ · '
-            f'⭐ {row["score"]}</span></div>'
-        )
-    return page("Reytinq", body, user)
-
-
-@app.route("/profile", methods=["GET", "POST"])
-def profile():
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if request.method == "POST":
-        nickname = request.form.get("nickname", "").strip()
-        try:
-            age = int(request.form.get("age", "0"))
-        except ValueError:
-            age = 0
-        if not nickname or not 6 <= age <= 120:
-            flash("Ləqəb və 6+ yaş daxil et.")
-            return redirect(url_for("profile"))
-        try:
-            with db() as conn:
-                conn.execute(
-                    "UPDATE users SET nickname=%s,age=%s WHERE id=%s",
-                    (nickname, age, user["id"])
-                )
-            flash("Profil yadda saxlandı.")
-        except psycopg.errors.UniqueViolation:
-            flash("Bu ləqəb artıq istifadə olunur.")
-        return redirect(url_for("profile"))
-    body = f"""
-    <form method="post">
-      <label>Ləqəb</label><input name="nickname" value="{user['nickname']}" maxlength="24" required>
-      <label>Yaş</label><input name="age" type="number" min="6" max="120" value="{user['age']}" required>
-      <button>Yadda saxla</button>
-    </form>
-    <h2>Hesabı sil</h2>
-    <p>Hesab, xallar və mərhələ irəliləyişi Neon bazasından silinəcək.</p>
-    <form method="post" action="/delete">
-      <label>Təsdiq üçün 8 rəqəmli kodu yaz</label>
-      <input name="code" type="password" inputmode="numeric" maxlength="8" required>
-      <button>Hesabı sil</button>
-    </form>
-    <p><a href="/friends">Dostlar</a></p>
-    """
-    return page("Profil", body, user)
-
-
-@app.post("/delete")
-def delete_account():
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    code = request.form.get("code", "")
-    with db() as conn:
-        saved = conn.execute(
-            "SELECT code_hash FROM users WHERE id=%s", (user["id"],)
-        ).fetchone()
-        if not saved or not check_password_hash(saved["code_hash"], code):
-            flash("Kod uyğun gəlmədi; hesab silinmədi.")
-            return redirect(url_for("profile"))
-        conn.execute("DELETE FROM users WHERE id=%s", (user["id"],))
-    session.clear()
-    flash("Hesab silindi.")
-    return redirect(url_for("home"))
-
-
-@app.route("/friends", methods=["GET", "POST"])
-def friends():
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if request.method == "POST":
-        nickname = request.form.get("nickname", "").strip()
-        with db() as conn:
-            target = conn.execute(
-                "SELECT id FROM users WHERE LOWER(nickname)=LOWER(%s)",
-                (nickname,)
-            ).fetchone()
-            if not target or target["id"] == user["id"]:
-                flash("Belə istifadəçi tapılmadı.")
-            else:
-                conn.execute("""
-                    INSERT INTO friendships(requester_id,target_id,status)
-                    VALUES (%s,%s,'pending')
-                    ON CONFLICT (requester_id,target_id) DO NOTHING
-                """, (user["id"], target["id"]))
-                flash("Dostluq sorğusu göndərildi.")
-        return redirect(url_for("friends"))
-    with db() as conn:
-        incoming = conn.execute("""
-            SELECT f.requester_id,u.nickname
-            FROM friendships f JOIN users u ON u.id=f.requester_id
-            WHERE f.target_id=%s AND f.status='pending'
-        """, (user["id"],)).fetchall()
-        accepted = conn.execute("""
-            SELECT u.nickname FROM friendships f
-            JOIN users u ON u.id=CASE
-              WHEN f.requester_id=%s THEN f.target_id ELSE f.requester_id END
-            WHERE (f.requester_id=%s OR f.target_id=%s) AND f.status='accepted'
-        """, (user["id"], user["id"], user["id"])).fetchall()
-    body = """
-    <form method="post">
-      <label>Dostunun ləqəbi</label><input name="nickname" maxlength="24" required>
-      <button>Sorğu göndər</button>
-    </form><h2>Dostların</h2>
-    """
-    body += "".join(f'<div class="row">{r["nickname"]}</div>' for r in accepted)
-    body += "<h2>Gələn sorğular</h2>"
-    for r in incoming:
-        body += f"""
-        <form class="row" method="post" action="/friends/accept/{r['requester_id']}">
-          <span>{r['nickname']}</span><button>Qəbul et</button>
-        </form>"""
-    return page("Dostlar", body, user)
-
-
-@app.post("/friends/accept/<int:requester_id>")
-def accept_friend(requester_id):
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    with db() as conn:
-        conn.execute("""
-            UPDATE friendships SET status='accepted'
-            WHERE requester_id=%s AND target_id=%s AND status='pending'
-        """, (requester_id, user["id"]))
-    return redirect(url_for("friends"))
-
-
-@app.route("/schedule", methods=["GET", "POST"])
-def schedule():
-    user = require_user()
-    if not user:
-        return redirect(url_for("home"))
-    if request.method == "POST":
-        time_value = request.form.get("time", "18:00")
-        minutes = int(request.form.get("minutes", "15"))
-        days = [int(x) for x in request.form.getlist("days") if x.isdigit()]
-        with db() as conn:
-            conn.execute("""
-                UPDATE users
-                SET reminder_time=%s, reminder_minutes=%s, reminder_days=%s::jsonb
-                WHERE id=%s
-            """, (time_value, minutes, json.dumps(days), user["id"]))
-        return redirect(url_for("schedule"))
-    days = user["reminder_days"] or [1, 2, 3, 4, 5, 6, 0]
-    labels = [("B.e.",1),("Ç.a.",2),("Ç.",3),("C.a.",4),("C.",5),("Ş.",6),("B.",0)]
-    options = "".join(
-        f'<label><input style="width:auto" type="checkbox" name="days" value="{n}" '
-        f'{"checked" if n in days else ""}>{label}</label> &nbsp;'
-        for label, n in labels
-    )
-    body = f"""
-    <form method="post" id="schedule">
-      <label>Saat</label><input type="time" name="time"
-        value="{user['reminder_time'] or '18:00'}" required>
-      <label>Gündəlik dərs müddəti</label>
-      <select name="minutes">
-        {''.join(f'<option value="{n}" {"selected" if user["reminder_minutes"]==n else ""}>{n} dəqiqə</option>' for n in [10,15,20,30,45,60])}
-      </select><p>Günlər:</p>{options}<p><button>Yadda saxla</button>
-      <button type="button" onclick="notifyOn()">Bildirişə icazə ver</button></p>
-    </form>
-    <p class="muted">Xatırlatma bu brauzer açıq olduqda işləyir. Brauzer bağlıkən və başqa cihazda bildiriş üçün ayrıca push xidməti qurmaq lazımdır.</p>
-    """
-    reminder = {
-        "time": str(user["reminder_time"] or "18:00")[:5],
-        "days": days,
-        "minutes": user["reminder_minutes"],
-    }
-    script = f"""
-    <script>
-      const reminder={json.dumps(reminder)};
-      async function notifyOn(){{
-        if(!("Notification" in window)){{alert("Bu brauzer bildirişləri dəstəkləmir.");return}}
-        const p=await Notification.requestPermission();
-        alert(p==="granted"?"Bildiriş aktivdir.":"Bildiriş icazəsi verilmədi.");
-      }}
-      setInterval(()=>{{
-        const d=new Date(),day=d.getDay(),t=d.toTimeString().slice(0,5);
-        const key="lingo-notified-"+d.toISOString().slice(0,10);
-        if(reminder.days.includes(day)&&t===reminder.time&&
-           Notification.permission==="granted"&&!localStorage.getItem(key)){{
-          new Notification("Lingo vaxtıdır!",{{body:`${{reminder.minutes}} dəqiqəlik dərsinə başla.`}});
-          localStorage.setItem(key,"1");
-        }}
-      }},30000);
-    </script>
-    """
-    return page("Gündəlik dərs planı", body, user, script)
-
-
-if __name__ == "__main__":
-    init_db()
-    # Hostinqdə PORT mühit dəyişənindən götürülür.
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
+Bash
+pip install -r requirements.txt
